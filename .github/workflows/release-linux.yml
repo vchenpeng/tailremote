@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 2.5.1 or 2.5.1-linux1)'
+        description: 'Release version (e.g. 2.5.2)'
         required: true
       notes:
         description: 'Release notes'
@@ -44,8 +44,8 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${INPUT_VERSION#v}"
-          if [[ ! "$VERSION" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]]; then
-            echo "::error::Invalid version '${INPUT_VERSION}'"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must be MAJOR.MINOR.PATCH, got '${INPUT_VERSION}'"
             exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -136,12 +136,11 @@ jobs:
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          PKGVER="${VERSION//-/_}"
           useradd -m builder
           WORK_DIR="/tmp/tailremote-arch-pkg"
           mkdir -p "$WORK_DIR" dist
           cp linux/packaging/arch/PKGBUILD linux/packaging/arch/tailremote.install "$WORK_DIR/"
-          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" "$WORK_DIR/PKGBUILD"
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "$WORK_DIR/PKGBUILD"
           chown -R builder:builder "$WORK_DIR"
           chmod -R a+rX "$PWD"
           echo 'COMPRESSZST=(zstd -c -T0 -19 -)' >> /etc/makepkg.conf
