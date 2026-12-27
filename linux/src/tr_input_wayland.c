@@ -542,22 +542,27 @@ void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy) {
     if (in->vptr && in->display) {
         static const double k_wayland_wheel_scale = 0.30;
         const uint32_t ts = tr_input_now_ms();
-        zwlr_virtual_pointer_v1_axis_source(in->vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+        /* One axis per frame: wlroots before 0.19.3 applies axis_source to
+         * only the current axis, so a dual-axis continuous frame can abort
+         * compositors such as Sway 1.9. */
         if (dy != 0.0) {
             wl_fixed_t fy = wl_fixed_from_double(dy * k_wayland_wheel_scale);
             if (fy == 0) fy = (dy > 0.0) ? 1 : -1;
+            zwlr_virtual_pointer_v1_axis_source(in->vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
             zwlr_virtual_pointer_v1_axis(in->vptr, ts,
                                          WL_POINTER_AXIS_VERTICAL_SCROLL,
                                          fy);
+            zwlr_virtual_pointer_v1_frame(in->vptr);
         }
         if (dx != 0.0) {
             wl_fixed_t fx = wl_fixed_from_double(dx * k_wayland_wheel_scale);
             if (fx == 0) fx = (dx > 0.0) ? 1 : -1;
+            zwlr_virtual_pointer_v1_axis_source(in->vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
             zwlr_virtual_pointer_v1_axis(in->vptr, ts,
                                          WL_POINTER_AXIS_HORIZONTAL_SCROLL,
                                          fx);
+            zwlr_virtual_pointer_v1_frame(in->vptr);
         }
-        zwlr_virtual_pointer_v1_frame(in->vptr);
         wl_display_flush(in->display);
     } else if (tr_input_portal_is_active(&in->portal)) {
         tr_input_portal_mouse_wheel(&in->portal, dx, dy);
