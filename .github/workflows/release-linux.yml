@@ -1,0 +1,217 @@
+name: Release Linux (Unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 2.5.1 or 2.5.1-linux1)'
+        required: true
+      notes:
+        description: 'Release notes'
+        required: false
+        default: ''
+      draft:
+        description: 'Create the GitHub Release as a draft'
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark the GitHub Release as a prerelease'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  ESBUILD_VERSION: '0.28.2'
+
+concurrency:
+  group: release-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve Linux Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION#v}"
+          if [[ ! "$VERSION" =~ ^[0-9][A-Za-z0-9.+:~-]*$ ]]; then
+            echo "::error::Invalid version '${INPUT_VERSION}'"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-linux-deb:
+    name: Linux .deb (${{ matrix.arch }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            esbuild_pkg: linux-x64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            esbuild_pkg: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Debian/Ubuntu build dependencies and pinned esbuild
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libwayland-dev libdrm-dev wayland-protocols libpipewire-0.3-dev \
+            libssl-dev libpam0g-dev libsystemd-dev libei-dev libx264-dev libopenh264-7 \
+            libxkbcommon0 python3 dpkg-dev binutils
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+
+      - name: Build and test Linux host
+        run: |
+          cmake -S linux -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTAILREMOTE_VERSION="${{ needs.meta.outputs.version }}"
+          cmake --build build-linux --parallel
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Build Debian package
+        run: |
+          ./linux/packaging/deb/build-deb.sh \
+            --binary build-linux/tailremote \
+            --version "${{ needs.meta.outputs.version }}" \
+            --arch "${{ matrix.arch }}" \
+            --out-dir dist
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-deb-${{ matrix.arch }}
+          path: dist/tailremote_*.deb
+          if-no-files-found: error
+
+  build-linux-arch:
+    name: Linux Arch Package (x86_64)
+    needs: meta
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            cmake ninja pkgconf libdrm wayland wayland-protocols libpipewire libei wl-clipboard \
+            curl openssl bzip2 tar zstd python nodejs npm x264
+          npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
+          ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=/opt/tailremote-esbuild/node_modules/.bin/terser" >> "$GITHUB_ENV"
+
+      - name: Build Arch package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          PKGVER="${VERSION//-/_}"
+          useradd -m builder
+          WORK_DIR="/tmp/tailremote-arch-pkg"
+          mkdir -p "$WORK_DIR" dist
+          cp linux/packaging/arch/PKGBUILD linux/packaging/arch/tailremote.install "$WORK_DIR/"
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" "$WORK_DIR/PKGBUILD"
+          chown -R builder:builder "$WORK_DIR"
+          chmod -R a+rX "$PWD"
+          echo 'COMPRESSZST=(zstd -c -T0 -19 -)' >> /etc/makepkg.conf
+          su - builder -c "cd '$WORK_DIR' && TAILREMOTE_SRC_DIR='$PWD' ESBUILD_PATH='$ESBUILD_PATH' ESBUILD_VERSION='$ESBUILD_VERSION' TERSER_PATH='$TERSER_PATH' makepkg -f --noconfirm"
+          cp "$WORK_DIR"/tailremote-*.pkg.tar.zst dist/
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-arch-x86_64
+          path: dist/tailremote-*.pkg.tar.zst
+          if-no-files-found: error
+
+  publish:
+    name: Publish Linux GitHub Release
+    needs: [meta, build-linux-deb, build-linux-arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux .deb artifacts (amd64)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-deb-amd64
+          path: release-artifacts
+
+      - name: Download Linux .deb artifacts (arm64)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-deb-arm64
+          path: release-artifacts
+
+      - name: Download Linux Arch artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: linux-arch-x86_64
+          path: release-artifacts
+
+      - name: Prepare checksums
+        run: |
+          cd release-artifacts
+          sha256sum tailremote_*.deb tailremote-*.pkg.tar.zst > SHA256SUMS.txt
+          ls -la
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+          DRAFT: ${{ inputs.draft }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.meta.outputs.tag }}"
+          VERSION="${{ needs.meta.outputs.version }}"
+          if [[ -z "$RELEASE_NOTES" ]]; then
+            RELEASE_NOTES="Unsigned Linux packages for TailRemote ${VERSION}."
+          fi
+          printf '%s\n' "$RELEASE_NOTES" > release-notes.txt
+
+          ARGS=(--title "TailRemote ${TAG} Linux" --notes-file release-notes.txt)
+          if [[ "$DRAFT" == "true" ]]; then
+            ARGS+=(--draft)
+          fi
+          if [[ "$PRERELEASE" == "true" ]]; then
+            ARGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release ${TAG} already exists. Choose a new version."
+            exit 1
+          fi
+
+          gh release create "$TAG" release-artifacts/* "${ARGS[@]}"
